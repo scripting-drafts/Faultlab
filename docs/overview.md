@@ -36,7 +36,8 @@ CPU hotplug is the strongest retirement mechanism in this design: unlike schedul
 | Path | Purpose |
 |---|---|
 | `apply.sh` | Installs the tools, systemd units and CPU-affinity configuration; updates GRUB |
-| `rollback.sh` | Removes installed components, restores a clean GRUB backup, strips isolation parameters and brings the configured fault CPUs online |
+| `rollback.sh` | Emergency removal: restores a clean GRUB backup, strips isolation parameters and brings the configured fault CPUs online |
+| `uninstall.sh` | Full removal of system and per-user installs, restores GRUB and preserves crash evidence unless `--purge` is used |
 | `install-user.sh` | Optional per-user crash collector for hosts where the system service is not installed |
 | `bin/faultlab` | Runs a command as root inside the dedicated lab slice, pinned to the configured fault CPUs |
 | `bin/faultlab-mode` | Switches between `retired`, `lab` and `status` |

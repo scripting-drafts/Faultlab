@@ -6,5 +6,5 @@ Install: `sudo ./apply.sh --fault-cpu N [--control-cpu M]`, then reboot.
 Control defaults to another core (same package/SMT width when possible).
 QA Sentinels and `faultlab-crashes` follow `/etc/faultlab/config`; crash folders: `/var/log/faultlab/crashes`.
 Lab: `sudo faultlab-mode lab` (session only; boot retires), then `sudo faultlab CMD`.
-Verify: `sudo faultlab-verify`; crashes: `sudo faultlab-crashes list`; rollback: `sudo ./rollback.sh`.
+Verify: `sudo faultlab-verify`; crashes: `sudo faultlab-crashes list`; remove: `sudo ./uninstall.sh [--purge]` (GRUB only: `sudo ./rollback.sh`).
 Rescue USB: `examples/rescue-usb/`; docs: `docs/fault-core-plan.md`, `docs/crash-logging.md`; MIT.
