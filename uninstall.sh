@@ -33,8 +33,8 @@ units and CPU fencing, then restore the pre-Faultlab GRUB configuration.
 
   --dry-run    show every action without changing anything (no root required)
   --yes        do not ask for confirmation
-  --purge      also delete GRUB backups, crash evidence in /var/log/faultlab*
-               and the default ~/faultlab-crashes store
+  --purge      also delete GRUB backups, crash evidence in /var/log/faultlab*,
+               the default ~/faultlab-crashes store and notifier state
   --all-users  clean per-user installs for every local user
                (default: only the user that invoked sudo)
   --no-grub    leave /etc/default/grub and the generated GRUB config untouched
@@ -362,18 +362,21 @@ cleanup_user() {
         as_user_systemctl "$user" "$uid" "$home" daemon-reload || true
     fi
 
-    unit=$home/.local/bin/faultlab-crashes
-    if [[ -L $unit ]]; then
-        target=$(readlink -- "$unit")
-        case $target in
-        *faultlab* | *Faultlab*) remove_file "$unit" ;;
-        *) warn "left $unit (points to $target)" ;;
-        esac
-    fi
     for unit in "$home/.local/bin"/faultlab-*; do
-        [[ -e $unit && ! -L $unit ]] || continue
-        say "  left $unit (not managed by Faultlab; remove it manually if unwanted)"
+        [[ -e $unit || -L $unit ]] || continue
+        if [[ -L $unit ]]; then
+            target=$(readlink -- "$unit")
+            case $target in
+            *faultlab* | *Faultlab*) remove_file "$unit" ;;
+            *) warn "left $unit (points to $target)" ;;
+            esac
+        else
+            say "  left $unit (not managed by Faultlab; remove it manually if unwanted)"
+        fi
     done
+    if ((purge)); then
+        remove_tree "$home/.local/state/faultlab-crash-notify"
+    fi
 }
 
 for user in "${users[@]}"; do

@@ -2,6 +2,12 @@ faultlab (0.1.2) resolute; urgency=medium
 
   * Add uninstall.sh for full system and per-user removal, with --purge for
     crash evidence and optional --dry-run.
+  * Install the crash notifier with the per-user collector and remove it on
+    uninstall; it now recognises both system and user collector units.
+  * Add install-notify.sh so the notifier can remain active after switching
+    from the user collector to the system faultlab-crashd service.
+  * Make the crash-feed label test derive the expected label from the live
+    fault context instead of a host-specific string.
 
  -- Gerard Sala <12766134+scripting-drafts@users.noreply.github.com>  Sat, 28 Nov 2026 21:15:18 +0100
 

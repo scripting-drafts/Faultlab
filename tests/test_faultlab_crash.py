@@ -384,7 +384,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(payload["component"], "probe")
         self.assertEqual(payload["faultcore_involved"], 1)
         self.assertIn("CPU: 2", payload["context"])
-        self.assertIn("fault_core=fault core (CPUs 2,8", payload["context"])
+        self.assertIn(f"fault_core={self.ctx.label()}", payload["context"])
         self.assertNotIn("unattributed", payload["context"])
         self.assertNotIn("sk-test0123456789abcdef", json.dumps(payload))
 
@@ -406,7 +406,7 @@ class StoreTests(unittest.TestCase):
         payload = qa_feed_record(record, path)
         self.assertIn("fault_core=unattributed", payload["context"])
         self.assertIn("matched_cpus=[]", payload["context"])
-        self.assertNotIn("fault_core=fault core (CPUs 2,8", payload["context"])
+        self.assertNotIn(f"fault_core={self.ctx.label()}", payload["context"])
 
     def test_qa_feed_backfill_is_idempotent(self) -> None:
         record = self._record()

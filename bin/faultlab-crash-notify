@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Raise a terminal when Faultlab captures a crash or QA records an unclean boot.
+
+This watcher reads the system and user JSONL feeds, the QA Sentinels boot
+table, and the collector state (system or user unit).  It never injects into
+either source and never runs faultlab-crashd.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(
+    os.environ.get(
+        "FAULTLAB_NOTIFY_STATE_DIR",
+        HOME / ".local" / "state" / "faultlab-crash-notify",
+    )
+)
+SYSTEM_FEED = Path(
+    os.environ.get(
+        "FAULTLAB_NOTIFY_SYSTEM_FEED", "/var/log/faultlab/crashes.jsonl"
+    )
+)
+USER_FEED = Path(
+    os.environ.get(
+        "FAULTLAB_NOTIFY_USER_FEED", HOME / "faultlab-crashes" / "qa.jsonl"
+    )
+)
+QA_DB = Path(
+    os.environ.get(
+        "FAULTLAB_NOTIFY_QA_DB", HOME / "QA-Sentinels" / "var" / "sentinels.db"
+    )
+)
+SYSTEM_UNIT = os.environ.get("FAULTLAB_NOTIFY_SYSTEM_UNIT", "faultlab-crashd")
+STATE_FILE = STATE_DIR / "state.json"
+REPORT_FILE = STATE_DIR / "last-report.txt"
+LOG_FILE = STATE_DIR / "notify.log"
+MAX_SEEN = 100
+
+
+def log(message: str) -> None:
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n"
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+    print(line.rstrip(), file=sys.stderr)
+
+
+def load_state() -> dict | None:
+    try:
+        data = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE_FILE)
+
+
+def read_new(path: Path, offset: int, seen: set[str]) -> tuple[list[dict], int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return [], offset
+    size = st.st_size
+    if size < offset:
+        offset = 0
+    if size <= offset:
+        return [], offset
+    try:
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            data = fh.read(size - offset)
+    except OSError:
+        return [], offset
+    cut = data.rfind(b"\n")
+    if cut < 0:
+        return [], offset
+    end = offset + cut + 1
+    records: list[dict] = []
+    for raw in data[: cut + 1].splitlines():
+        try:
+            rec = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rid = str(rec.get("id") or "").strip()
+        if rid and rid in seen:
+            continue
+        schema = str(rec.get("schema") or "")
+        if schema and not schema.startswith(("faultlab.crash", "qa.crashfeed")):
+            continue
+        records.append(rec)
+    return records, end
+
+
+def latest_boot() -> dict | None:
+    if not QA_DB.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(
+            f"file:{QA_DB}?mode=ro", uri=True, timeout=3
+        )
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT boot_id, start_ts, last_ts, ended_clean, last_message
+            FROM boots
+            ORDER BY start_ts DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        conn.close()
+    except (sqlite3.Error, OSError):
+        return None
+    return dict(row) if row else None
+
+
+def _unit_state(scope: str = "system") -> dict:
+    args = ["systemctl"]
+    if scope == "user":
+        args.append("--user")
+    try:
+        out = subprocess.run(
+            [
+                *args,
+                "show",
+                SYSTEM_UNIT,
+                "-p",
+                "LoadState",
+                "-p",
+                "ActiveState",
+                "-p",
+                "Result",
+                "--value",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        values = out.stdout.splitlines()
+        load = values[0].strip() if len(values) > 0 else "unknown"
+        active = values[1].strip() if len(values) > 1 else "unknown"
+        result = values[2].strip() if len(values) > 2 else "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        load, active, result = "unknown", "unknown", "unknown"
+    return {
+        "unit": SYSTEM_UNIT,
+        "scope": scope,
+        "load": load,
+        "active": active,
+        "result": result,
+    }
+
+
+def collector_state() -> dict:
+    system = _unit_state("system")
+    user = _unit_state("user")
+    active = ("active", "activating", "reloading")
+    chosen = next(
+        (state for state in (system, user) if state["active"] in active),
+        system if system["load"] != "not-found" else user,
+    )
+    chosen["ok"] = chosen["active"] in active
+    return chosen
+
+
+def format_collector(collector: dict) -> str:
+    scope = collector.get("scope", "system")
+    check = "systemctl --user status" if scope == "user" else "systemctl status"
+    return "\n".join(
+        [
+            "Faultlab crash collector is not running",
+            f"  unit  : {collector.get('unit') or SYSTEM_UNIT}",
+            f"  scope : {scope}",
+            f"  state : {collector.get('active', '?')}",
+            f"  result: {collector.get('result', '?')}",
+            f"  check : {check} {collector.get('unit') or SYSTEM_UNIT}",
+        ]
+    )
+
+
+def format_incident(rec: dict) -> str:
+    lines = [
+        f"Faultlab crash captured: {rec.get('id', '?')}",
+        f"  time       : {rec.get('last_ts') or rec.get('ts') or '?'}",
+        f"  kind       : {rec.get('kind', '?')}",
+        f"  severity   : {rec.get('severity', '?')}",
+        f"  process    : {rec.get('comm') or rec.get('exe') or '?'}",
+        f"  signal     : {rec.get('sig', '?')}",
+        f"  attribution: {rec.get('attribution', '?')}",
+        f"  fault CPUs : {rec.get('fault_cpus', '?')}",
+        f"  incident   : {rec.get('incident_dir') or rec.get('corefile') or '?'}",
+    ]
+    ctx = str(rec.get("context") or "").strip()
+    if ctx:
+        lines.append("  context:")
+        lines.extend(f"    {line}" for line in ctx.splitlines()[:12])
+    return "\n".join(lines)
+
+
+def format_boot(row: dict) -> str:
+    clean = row.get("ended_clean")
+    verdict = "UNCLEAN" if str(clean) in ("0", "False", "false") else "clean"
+    lines = [
+        f"Boot ended {verdict}: {row.get('boot_id', '?')}",
+        f"  start      : {row.get('start_ts') or '?'}",
+        f"  last entry : {row.get('last_ts') or '?'}",
+    ]
+    last = str(row.get("last_message") or "").strip()
+    if last:
+        lines.append("  last msg   : " + last[:900])
+    return "\n".join(lines)
+
+
+def build_report(incidents: list[dict], boot_row: dict | None,
+                 boot_changed: bool, collector_down: bool,
+                 collector: dict) -> str:
+    parts = ["Faultlab / QA crash notification",
+             f"generated: {time.strftime('%Y-%m-%dT%H:%M:%S%z')}", ""]
+    if collector_down:
+        parts += [format_collector(collector), ""]
+    if boot_row is not None and boot_changed and str(
+        boot_row.get("ended_clean")
+    ) in ("0", "False", "false"):
+        parts += [format_boot(boot_row), ""]
+    if incidents:
+        parts.append(f"New crash incidents: {len(incidents)}")
+        for rec in incidents[-5:]:
+            parts += [format_incident(rec), ""]
+    parts.append("Close this terminal when done.")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def open_terminal(report: Path) -> tuple[bool, str]:
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return False, "no graphical display"
+    shell = 'cat "$1"; printf "\\n"; exec bash'
+    candidates = [
+        ["gnome-terminal", "--title=Faultlab crash", "--", "bash", "-c",
+         shell, "_", str(report)],
+        ["x-terminal-emulator", "-e", "bash", "-c", shell, "_", str(report)],
+        ["xterm", "-hold", "-e", "bash", "-c", shell, "_", str(report)],
+    ]
+    for cmd in candidates:
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            return True, cmd[0]
+        except OSError as exc:
+            log(f"terminal launch failed with {cmd[0]}: {exc}")
+    return False, "no terminal emulator"
+
+
+def initial_state() -> dict:
+    sys_size = SYSTEM_FEED.stat().st_size if SYSTEM_FEED.is_file() else 0
+    user_size = USER_FEED.stat().st_size if USER_FEED.is_file() else 0
+    boot = latest_boot()
+    return {
+        "system_offset": sys_size,
+        "user_offset": user_size,
+        "seen_ids": [],
+        "last_boot_id": (boot or {}).get("boot_id", ""),
+        "last_collector_state": collector_state()["active"],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--test", action="store_true",
+                    help="raise a sample terminal and do not touch state")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the report without opening a terminal or saving state")
+    args = ap.parse_args()
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+
+    if args.test:
+        sample = (
+            "Faultlab / QA crash notification\n"
+            "generated: test\n\n"
+            "This is a test notification. No crash feed or boot state was read.\n"
+            "Close this terminal when done.\n"
+        )
+        REPORT_FILE.write_text(sample)
+        os.chmod(REPORT_FILE, 0o600)
+        if args.dry_run:
+            print(sample)
+            return 0
+        ok, why = open_terminal(REPORT_FILE)
+        log(f"test notification via {why}" if ok else f"test notification failed: {why}")
+        return 0 if ok else 1
+
+    state = load_state()
+    if state is None:
+        state = initial_state()
+        save_state(state)
+        log(
+            "initialized; suppressed historical feed and boot record "
+            f"(boot={state.get('last_boot_id') or 'none'})"
+        )
+        return 0
+
+    seen = set(str(x) for x in state.get("seen_ids", []))
+    incidents: list[dict] = []
+    sys_offset = int(state.get("system_offset", 0) or 0)
+    user_offset = int(state.get("user_offset", 0) or 0)
+
+    sys_records, sys_offset = read_new(SYSTEM_FEED, sys_offset, seen)
+    user_records, user_offset = read_new(USER_FEED, user_offset, seen)
+    incidents.extend(sys_records)
+    incidents.extend(user_records)
+
+    boot = latest_boot()
+    boot_changed = bool(
+        boot and boot.get("boot_id") != state.get("last_boot_id", "")
+    )
+    collector = collector_state()
+    collector_changed = collector["active"] != state.get(
+        "last_collector_state", collector["active"]
+    )
+    collector_down = (
+        collector_changed
+        and collector["active"] not in ("unknown", "")
+        and not collector["ok"]
+    )
+
+    report = build_report(
+        incidents, boot, boot_changed, collector_down, collector
+    )
+    has_report = bool(incidents) or collector_down or (
+        boot_changed
+        and boot is not None
+        and str(boot.get("ended_clean")) in ("0", "False", "false")
+    )
+
+    if not has_report:
+        state["system_offset"] = sys_offset
+        state["user_offset"] = user_offset
+        if boot is not None:
+            state["last_boot_id"] = boot.get("boot_id", "")
+        if collector["active"] not in ("unknown", ""):
+            state["last_collector_state"] = collector["active"]
+        save_state(state)
+        return 0
+
+    REPORT_FILE.write_text(report)
+    os.chmod(REPORT_FILE, 0o600)
+    if args.dry_run:
+        print(report)
+        return 0
+
+    ok, why = open_terminal(REPORT_FILE)
+    if not ok:
+        log(f"notification not raised: {why}")
+        return 1
+
+    state["system_offset"] = sys_offset
+    state["user_offset"] = user_offset
+    if boot is not None:
+        state["last_boot_id"] = boot.get("boot_id", "")
+    if collector["active"] not in ("unknown", ""):
+        state["last_collector_state"] = collector["active"]
+    new_ids = [str(r.get("id")) for r in incidents if r.get("id")]
+    state["seen_ids"] = list(dict.fromkeys(list(seen) + new_ids))[-MAX_SEEN:]
+    save_state(state)
+    log(
+        f"raised terminal via {why}; incidents={len(incidents)} "
+        f"unclean_boot={has_report and not incidents and not collector_down} "
+        f"collector_down={collector_down}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

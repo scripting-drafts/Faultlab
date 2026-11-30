@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch Faultlab crash feed and QA boot record
+Documentation=https://github.com/scripting-drafts/Faultlab/blob/main/docs/crash-logging.md
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=@INTERVAL@
+AccuracySec=5s
+Unit=faultlab-crash-notify.service
+
+[Install]
+WantedBy=timers.target

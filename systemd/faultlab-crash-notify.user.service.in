@@ -1,0 +1,16 @@
+[Unit]
+Description=Raise a terminal for Faultlab crash or unclean boot
+Documentation=https://github.com/scripting-drafts/Faultlab/blob/main/docs/crash-logging.md
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=@EXEC@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@STATE_DIR@

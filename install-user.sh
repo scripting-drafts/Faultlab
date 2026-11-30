@@ -12,7 +12,7 @@ show_help() {
 usage: ./install-user.sh [--dir PATH] [--disable]
 
   --dir PATH   crash store (default: \$HOME/faultlab-crashes)
-  --disable    stop and remove the user service
+  --disable    stop and remove the user service and crash notifier
 EOF
 }
 
@@ -30,13 +30,18 @@ done
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 unit=$unit_dir/faultlab-crashd.service
 dropin_dir=$unit_dir/faultlab-crashd.service.d
+notify_unit=$unit_dir/faultlab-crash-notify.service
+notify_timer=$unit_dir/faultlab-crash-notify.timer
+notify_state=${FAULTLAB_NOTIFY_STATE_DIR:-$HOME/.local/state/faultlab-crash-notify}
+notify_interval=${FAULTLAB_NOTIFY_INTERVAL:-15s}
 
 if [[ $action == disable ]]; then
+    systemctl --user disable --now faultlab-crash-notify.timer 2>/dev/null || true
     systemctl --user disable --now faultlab-crashd.service 2>/dev/null || true
-    rm -f "$unit"
+    rm -f "$unit" "$notify_unit" "$notify_timer"
     rm -rf "$dropin_dir"
     systemctl --user daemon-reload
-    echo "removed user faultlab-crashd service"
+    echo "removed user faultlab-crashd service and crash notifier"
     exit 0
 fi
 
@@ -51,6 +56,10 @@ if systemctl is-active --quiet faultlab-crashd.service 2>/dev/null; then
 fi
 if [[ ! -x $here/bin/faultlab-crashd ]]; then
     echo "install-user.sh: $here/bin/faultlab-crashd is missing" >&2
+    exit 1
+fi
+if [[ ! -x $here/bin/faultlab-crash-notify ]]; then
+    echo "install-user.sh: $here/bin/faultlab-crash-notify is missing" >&2
     exit 1
 fi
 
@@ -76,6 +85,27 @@ Path(target).write_text(text)
 PY
 chmod 0644 "$unit"
 
+python3 - "$here/systemd/faultlab-crash-notify.user.service.in" \
+    "$notify_unit" "$here/bin/faultlab-crash-notify" "$notify_state" <<'PY'
+import sys
+from pathlib import Path
+template, target, exec_path, state_dir = sys.argv[1:5]
+text = Path(template).read_text()
+text = text.replace("@EXEC@", exec_path).replace("@STATE_DIR@", state_dir)
+Path(target).write_text(text)
+PY
+python3 - "$here/systemd/faultlab-crash-notify.user.timer.in" \
+    "$notify_timer" "$notify_interval" <<'PY'
+import sys
+from pathlib import Path
+template, target, interval = sys.argv[1:4]
+Path(target).write_text(
+    Path(template).read_text().replace("@INTERVAL@", interval)
+)
+PY
+chmod 0644 "$notify_unit" "$notify_timer"
+install -d -m 0700 "$notify_state"
+
 rm -rf "$dropin_dir"
 if [[ -n $safe ]]; then
     install -d -m 0755 "$dropin_dir"
@@ -89,12 +119,14 @@ fi
 systemctl --user daemon-reload
 systemctl --user enable --now faultlab-crashd.service
 systemctl --user restart faultlab-crashd.service
+systemctl --user enable --now faultlab-crash-notify.timer
 if [[ ! -d $HOME/.local/bin ]]; then
     install -d -m 0755 "$HOME/.local/bin"
 fi
 ln -sfn "$here/bin/faultlab-crashes" "$HOME/.local/bin/faultlab-crashes"
+ln -sfn "$here/bin/faultlab-crash-notify" "$HOME/.local/bin/faultlab-crash-notify"
 
-echo "installed user faultlab-crashd.service"
+echo "installed user faultlab-crashd.service and crash notifier"
 echo "crash store: $crash_dir"
 echo "inspect:     faultlab-crashes status"
 if [[ -d /var/log/faultlab/crashes ]] && [[ ! -w /var/log/faultlab/crashes ]]; then

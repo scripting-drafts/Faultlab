@@ -98,6 +98,16 @@ cannot read root-only coredumps, pstore records or the rasdaemon database.  To
 keep it running after logout or across reboots, enable linger once:
 `loginctl enable-linger "$USER"`.
 
+`install-user.sh` also installs `faultlab-crash-notify.timer`.  It runs every
+15 seconds, reads the system and user JSONL feeds plus the QA Sentinels boot
+table, and raises a terminal only for a new incident, an unclean boot or a
+collector that stopped.  Set `FAULTLAB_NOTIFY_INTERVAL` to change the interval,
+or disable the timer with `systemctl --user disable --now
+faultlab-crash-notify.timer`.  `install-user.sh --disable` removes both the
+collector and the notifier.  After switching to the system collector, keep the
+notifier with `./install-notify.sh` (it needs no root and reads the system
+feed when that feed is readable by the user).
+
 ## pstore and kdump
 
 `systemd-pstore` imports firmware panic records at boot.  The system collector
