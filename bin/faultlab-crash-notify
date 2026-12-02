@@ -136,7 +136,30 @@ def latest_boot() -> dict | None:
     return dict(row) if row else None
 
 
+def _user_unit_file(unit: str) -> bool:
+    """True when a user-scope unit file exists.
+
+    Asking systemd about a missing unit creates a stub unit and logs
+    ``Failed to load configuration`` on every notify cycle. Skip the query when
+    there is no file to load.
+    """
+    roots = [
+        Path.home() / ".config" / "systemd" / "user",
+        Path("/etc/systemd/user"),
+        Path("/usr/lib/systemd/user"),
+    ]
+    return any((root / f"{unit}.service").is_file() for root in roots)
+
+
 def _unit_state(scope: str = "system") -> dict:
+    if scope == "user" and not _user_unit_file(SYSTEM_UNIT):
+        return {
+            "unit": SYSTEM_UNIT,
+            "scope": "user",
+            "load": "not-found",
+            "active": "inactive",
+            "result": "success",
+        }
     args = ["systemctl"]
     if scope == "user":
         args.append("--user")
